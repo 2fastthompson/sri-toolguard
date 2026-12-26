@@ -92,16 +92,29 @@ class ToolGuard:
 
     signing_key: optional Ed25519PrivateKey. If omitted, a fresh key is made in
     memory for this run. The private key is never written to disk.
+    hybrid_pqc: False (default) signs with Ed25519 only. True signs every record
+    and the Merkle root with BOTH Ed25519 and NIST FIPS 204 ML-DSA-87, and needs
+    the optional extra: pip install "sri-toolguard[pqc]". If that extra is
+    missing, creating a hybrid ToolGuard raises an error (never a silent
+    Ed25519-only fallback).
     """
 
     def __init__(self, policy: Policy, bundle_dir="proof_bundle", signing_key=None,
-                 clock=time.time) -> None:
+                 clock=time.time, hybrid_pqc: bool = False) -> None:
         if not isinstance(policy, Policy):
             raise TypeError("policy must be a Policy")
         self.policy = policy
         self.bundle_dir = Path(bundle_dir)
         self._priv = signing_key if signing_key is not None else Ed25519PrivateKey.generate()
         self.public_key_hex = _public_hex(self._priv.public_key())
+        self.hybrid_pqc = bool(hybrid_pqc)
+        self._pqc_sk = None
+        self.ml_dsa_public_key_hex = None
+        if self.hybrid_pqc:
+            from .pqc import ml_dsa_keygen
+            pk, sk = ml_dsa_keygen()  # raises PQCBackendMissing if extra not installed
+            self._pqc_sk = sk
+            self.ml_dsa_public_key_hex = pk.hex()
         self._clock = clock
         self._lock = threading.RLock()
         self._entries: list[dict] = []
@@ -241,7 +254,14 @@ class ToolGuard:
                 "recorded_at": float(self._clock()),
             }
             event["event_hash"] = sha256_hex(event_payload(event))
-            event["signature"] = self._priv.sign(event_payload(event)).hex()
+            if self.hybrid_pqc:
+                from .pqc import hybrid_message, ml_dsa_sign
+                msg = hybrid_message(event_payload(event), self.public_key_hex,
+                                     self.ml_dsa_public_key_hex)
+                event["signature"] = self._priv.sign(msg).hex()
+                event["ml_dsa_signature"] = ml_dsa_sign(self._pqc_sk, msg).hex()
+            else:
+                event["signature"] = self._priv.sign(event_payload(event)).hex()
             prev = self._entries[-1]["entry_hash"] if self._entries else GENESIS_HASH
             entry = {"seq": seq, "prev_entry_hash": prev, "event": event}
             entry["entry_hash"] = entry_hash_of(entry)
@@ -272,6 +292,10 @@ class ToolGuard:
                 "policy": self.policy.to_dict(),
                 "policy_hash": self.policy.policy_hash(),
             }
+            if self.hybrid_pqc:
+                from .pqc import HYBRID_SCHEME
+                manifest["signature_scheme"] = HYBRID_SCHEME
+                manifest["ml_dsa_public_key"] = self.ml_dsa_public_key_hex
             ids = [e["event"]["record_id"] for e in self._entries]
             tree = MerkleTree(ids)
             root = tree.root()
@@ -279,8 +303,14 @@ class ToolGuard:
                 "leaf_ids": ids,
                 "root": root,
                 "root_signature": self._priv.sign(signed_root_payload(root, len(ids))).hex(),
-                "proofs": tree.proofs(),
             }
+            if self.hybrid_pqc:
+                from .pqc import hybrid_message, ml_dsa_sign
+                rmsg = hybrid_message(signed_root_payload(root, len(ids)), self.public_key_hex,
+                                      self.ml_dsa_public_key_hex)
+                merkle["root_signature"] = self._priv.sign(rmsg).hex()
+                merkle["root_ml_dsa_signature"] = ml_dsa_sign(self._pqc_sk, rmsg).hex()
+            merkle["proofs"] = tree.proofs()
             _atomic_write_json(d / "manifest.json", manifest)
             _atomic_write_json(d / "records.json", {"entries": self._entries})
             _atomic_write_json(d / "merkle.json", merkle)

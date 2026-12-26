@@ -167,6 +167,7 @@ Contact: sri.execution@gmail.com
 
 - `examples/mcp_tool_demo.py`: wraps MCP-style `transfer_funds(to, amount_usd)` and `run_shell_command(cmd)`. A safe call is allowed, prompt-injected calls (a 9,500 USD transfer to a blocked wallet, `rm -rf /`, a chained `curl`) are blocked before the tool runs, the offline checker prints `PASS`, then one changed byte makes it print `FAIL`. The demo shell tool is simulated and never starts a real shell.
 - `examples/agent_tool_loop_demo.py`: wraps the `{"send_payment": ..., "read_file": ...}` dispatch table of a normal agent loop and feeds it scripted OpenAI-style JSON tool calls, including a path traversal, an over-limit payment, a high-risk delete without and with 2-of-3 approvals, and an unknown tool.
+- `examples/hybrid_pqc_demo.py`: optional hybrid signing with Ed25519 + ML-DSA-87. The hybrid bundle passes the offline check; a 1-byte change to either signature, and a downgrade-strip attack, all fail. Needs the optional `[pqc]` extra. See [docs/hybrid-pqc-signing.md](docs/hybrid-pqc-signing.md).
 
 ## Proof bundle
 
@@ -181,6 +182,21 @@ The signing key is made in memory for each run and is never written to disk. The
 Canonical JSON sorts keys recursively and uses compact separators. Hash links: `entry_hash` = SHA-256 of the entry without `entry_hash`; the first `prev_entry_hash` is 64 zeros. Merkle rule: leaf = SHA-256 of `{"leaf_id": id}`; pair = SHA-256 of `{"left": L, "right": R}`; an odd last node = SHA-256 of `{"node": L}`. The root is signed over `{"merkle_root": root, "leaf_count": n}`. These are the same rules as the public SRI integrity verifier.
 
 The checker also recomputes every decision from the stored policy, so a record marked allowed that the policy would refuse fails even if it was re-signed. It also walks the records in order for single-use tools, so a second allowed record for a single-use tool fails even if it was re-signed.
+
+## Optional: hybrid post-quantum signing (Ed25519 + ML-DSA-87)
+
+Default mode signs every proof record and the Merkle root with Ed25519 and needs nothing beyond what it needed before. Hybrid mode is optional: each record and the Merkle root then carry **two** signatures, Ed25519 plus **ML-DSA-87** (the NIST FIPS 204 post-quantum signature standard), and the offline check passes only if **both** are valid.
+
+```
+pip install "sri-toolguard[pqc]"
+python examples/hybrid_pqc_demo.py
+```
+
+```python
+guard = ToolGuard(policy, bundle_dir="proof_bundle", hybrid_pqc=True)
+```
+
+A hybrid bundle records `"signature_scheme": "ed25519+ml-dsa-87"` and both public keys in `manifest.json`, and both signatures on every record and on the Merkle root. `python -m sri_toolguard verify proof_bundle` detects the scheme by itself. It fails closed on a 1-byte change to the content or to either signature, on a wrong public key, and on a downgrade-strip attack that removes the ML-DSA-87 parts or the scheme marker. If a hybrid bundle is checked where the `[pqc]` extra is not installed, the check prints `FAIL PQC_BACKEND_MISSING` and never falls back to Ed25519-only. The extra uses `dilithium-py`, which is pure Python. Details: [docs/hybrid-pqc-signing.md](docs/hybrid-pqc-signing.md).
 
 ## Limits
 

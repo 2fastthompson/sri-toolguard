@@ -16,6 +16,15 @@ Checks, in order:
      bundle was re-signed, and a later SINGLE_USE_EXHAUSTED refusal is valid
      only if that tool was already allowed earlier
 No private keys and no network are needed.
+
+Signature schemes:
+  (no "signature_scheme" in the manifest)  Ed25519 only, the default.
+  "ed25519+ml-dsa-87"                     hybrid: every record and the Merkle
+      root carry BOTH an Ed25519 signature and an ML-DSA-87 signature, and BOTH
+      must verify. Needs the optional extra (pip install "sri-toolguard[pqc]").
+      If the extra is missing, a hybrid bundle FAILS with PQC_BACKEND_MISSING;
+      it is never checked as Ed25519-only. Removing the ML-DSA parts or the
+      scheme marker from a hybrid bundle also FAILS.
 """
 from __future__ import annotations
 
@@ -29,6 +38,9 @@ from .guard import BUNDLE_FORMAT, GENESIS_HASH, entry_hash_of, event_payload
 from .hashutil import is_hex, sha256_hex
 from .merkle import MerkleTree, signed_root_payload
 from .policy import Policy, evaluate, is_single_use
+from .pqc import (ED25519_SCHEME, HYBRID_SCHEME, ML_DSA_87_PUBLIC_KEY_BYTES,
+                  ML_DSA_87_SIGNATURE_BYTES, PQCBackendMissing, hybrid_message,
+                  ml_dsa_verify, pqc_available)
 
 REQUIRED_FILES = ("manifest.json", "records.json", "merkle.json")
 
@@ -61,6 +73,38 @@ def _verify_sig(pub: Ed25519PublicKey, payload: bytes, sig) -> bool:
         return False
 
 
+def _has_hybrid_markers(manifest: dict, records, merkle) -> bool:
+    """True if any ML-DSA part is present anywhere in the bundle."""
+    if "ml_dsa_public_key" in manifest:
+        return True
+    if isinstance(merkle, dict) and "root_ml_dsa_signature" in merkle:
+        return True
+    if isinstance(records, dict) and isinstance(records.get("entries"), list):
+        for e in records["entries"]:
+            if isinstance(e, dict) and isinstance(e.get("event"), dict) \
+                    and "ml_dsa_signature" in e["event"]:
+                return True
+    return False
+
+
+def _detect_scheme(manifest: dict, records, merkle) -> str:
+    """Return ED25519_SCHEME or HYBRID_SCHEME, or raise BundleError (fail closed)."""
+    markers = _has_hybrid_markers(manifest, records, merkle)
+    if "signature_scheme" not in manifest:
+        if markers:
+            # Looks like a hybrid bundle whose scheme marker was removed.
+            raise BundleError("HYBRID_SCHEME_MARKER_MISSING")
+        return ED25519_SCHEME
+    scheme = manifest.get("signature_scheme")
+    if scheme == HYBRID_SCHEME:
+        return HYBRID_SCHEME
+    if scheme == ED25519_SCHEME and not markers:
+        return ED25519_SCHEME
+    if scheme == ED25519_SCHEME and markers:
+        raise BundleError("HYBRID_DOWNGRADE_DETECTED")
+    raise BundleError("UNKNOWN_SIGNATURE_SCHEME")
+
+
 def verify_bundle(bundle_dir) -> tuple[bool, str, list[str]]:
     """Returns (ok, reason, checks_passed)."""
     checks: list[str] = []
@@ -73,6 +117,19 @@ def verify_bundle(bundle_dir) -> tuple[bool, str, list[str]]:
         merkle = _load(d / "merkle.json")
         if not all(isinstance(x, dict) for x in (manifest, records, merkle)):
             raise BundleError("BAD_SCHEMA")
+        scheme = _detect_scheme(manifest, records, merkle)
+        hybrid = scheme == HYBRID_SCHEME
+        pqc_pub = None
+        pqc_pub_hex = None
+        if hybrid:
+            if not pqc_available():
+                raise BundleError("PQC_BACKEND_MISSING:hybrid ed25519+ml-dsa-87 bundle needs "
+                                  "the optional extra (pip install sri-toolguard[pqc]); "
+                                  "refusing to check it as Ed25519-only")
+            pqc_pub_hex = manifest.get("ml_dsa_public_key")
+            if not is_hex(pqc_pub_hex, ML_DSA_87_PUBLIC_KEY_BYTES * 2):
+                raise BundleError("BAD_ML_DSA_PUBLIC_KEY")
+            pqc_pub = bytes.fromhex(pqc_pub_hex)
         if manifest.get("format") != BUNDLE_FORMAT:
             raise BundleError("UNKNOWN_BUNDLE_FORMAT")
         pub_hex = manifest.get("issuer_public_key")
@@ -86,6 +143,27 @@ def verify_bundle(bundle_dir) -> tuple[bool, str, list[str]]:
         if manifest.get("policy_hash") != policy.policy_hash():
             raise BundleError("POLICY_HASH_MISMATCH")
         checks.append("manifest loaded (public key and policy only)")
+        if hybrid:
+            checks.append("signature scheme: ed25519+ml-dsa-87 (both signatures required)")
+
+        def signed_bytes(payload: bytes) -> bytes:
+            if hybrid:
+                return hybrid_message(payload, pub_hex, pqc_pub_hex)
+            return payload
+
+        def check_pqc(payload: bytes, sig, where: str) -> None:
+            if not hybrid:
+                return
+            if sig is None:
+                raise BundleError(f"ML_DSA_SIGNATURE_MISSING:{where}")
+            if not is_hex(sig, ML_DSA_87_SIGNATURE_BYTES * 2):
+                raise BundleError(f"ML_DSA_SIGNATURE_INVALID:{where}")
+            try:
+                ok = ml_dsa_verify(pqc_pub, signed_bytes(payload), bytes.fromhex(sig))
+            except PQCBackendMissing:
+                raise BundleError("PQC_BACKEND_MISSING")
+            if not ok:
+                raise BundleError(f"ML_DSA_SIGNATURE_INVALID:{where}")
 
         entries = records.get("entries")
         if not isinstance(entries, list):
@@ -105,8 +183,9 @@ def verify_bundle(bundle_dir) -> tuple[bool, str, list[str]]:
             payload = event_payload(ev)
             if ev.get("event_hash") != sha256_hex(payload):
                 raise BundleError(f"EVENT_HASH_MISMATCH:entry {i + 1}")
-            if not _verify_sig(pub, payload, ev.get("signature")):
+            if not _verify_sig(pub, signed_bytes(payload), ev.get("signature")):
                 raise BundleError(f"SIGNATURE_INVALID:entry {i + 1}")
+            check_pqc(payload, ev.get("ml_dsa_signature"), f"entry {i + 1}")
             if ev.get("seq") != i + 1:
                 raise BundleError(f"EVENT_SEQ_MISMATCH:entry {i + 1}")
             if ev.get("issuer_public_key") != pub_hex:
@@ -118,7 +197,10 @@ def verify_bundle(bundle_dir) -> tuple[bool, str, list[str]]:
                 raise BundleError(f"BAD_RECORD_ID:entry {i + 1}")
             ids.append(rid)
             prev = e["entry_hash"]
-        checks.append(f"records: {len(entries)} signed records, hash links and sequence valid")
+        if hybrid:
+            checks.append(f"records: {len(entries)} records, Ed25519 AND ML-DSA-87 signatures valid, hash links and sequence valid")
+        else:
+            checks.append(f"records: {len(entries)} signed records, hash links and sequence valid")
 
         allowed = denied = 0
         spent_single_use = set()
@@ -165,15 +247,20 @@ def verify_bundle(bundle_dir) -> tuple[bool, str, list[str]]:
         root = tree.root()
         if merkle.get("root") != root:
             raise BundleError("MERKLE_ROOT_MISMATCH")
-        if not _verify_sig(pub, signed_root_payload(root, len(leaf_ids)), merkle.get("root_signature")):
+        root_payload = signed_root_payload(root, len(leaf_ids))
+        if not _verify_sig(pub, signed_bytes(root_payload), merkle.get("root_signature")):
             raise BundleError("MERKLE_ROOT_SIGNATURE_INVALID")
+        check_pqc(root_payload, merkle.get("root_ml_dsa_signature"), "merkle root")
         proofs = merkle.get("proofs")
         if not isinstance(proofs, dict) or set(proofs) != set(leaf_ids):
             raise BundleError("MERKLE_PROOFS_MISSING")
         for lid in leaf_ids:
             if not MerkleTree.verify_proof(lid, proofs[lid], root):
                 raise BundleError(f"MERKLE_PROOF_INVALID:{lid}")
-        checks.append(f"merkle: root {root[:16]}... signed, {len(leaf_ids)} inclusion proofs valid")
+        if hybrid:
+            checks.append(f"merkle: root {root[:16]}... Ed25519 AND ML-DSA-87 signed, {len(leaf_ids)} inclusion proofs valid")
+        else:
+            checks.append(f"merkle: root {root[:16]}... signed, {len(leaf_ids)} inclusion proofs valid")
         return True, "OK", checks
     except BundleError as e:
         return False, e.reason, checks
