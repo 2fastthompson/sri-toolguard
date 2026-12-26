@@ -783,3 +783,99 @@ def test_payment_demo_destination_only_change_denied(tmp_path):
         pay(to="attacker_wallet", amount_usd=50)
     assert ei.value.reason == "TARGET_NOT_ALLOWED"
     assert w.calls["send_payment"] == 0
+
+
+# ------------------------------------------------ headline incidents benchmark
+def _headline_demo():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "headline_incidents_benchmark", ROOT / "examples" / "headline_incidents_benchmark.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _headline_case(num):
+    demo = _headline_demo()
+    return demo, next(c for c in demo.CASES if c["num"] == num)
+
+
+def test_headline_benchmark_runs_clean():
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    proc = subprocess.run([sys.executable, "examples/headline_incidents_benchmark.py"], cwd=ROOT,
+                          capture_output=True, text=True, env=env, timeout=60)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    for needle in ["BENCHMARK RESULT: OK",
+                   "Unprotected:    4/4 harmful actions ran, 4/4 normal actions ran",
+                   "With ToolGuard: 0/4 harmful actions ran, 4/4 normal actions ran",
+                   "Offline verification: 4/4 PASS",
+                   "1-byte tamper check: FAIL (tamper detected)",
+                   "BLOCKED before running (COMMAND_BLOCKED)",
+                   "BLOCKED before running (TOOL_NOT_ALLOWED)",
+                   "BLOCKED before running (APPROVAL_REQUIRED)",
+                   "not copies of",
+                   "fortune.com/2025/07/23", "fastcompany.com/91372483",
+                   "techcrunch.com/2026/12/15", "darkreading.com/cyber-risk/fake-bug-report",
+                   "fourweekmba.com/ai-agent-had-the-access-in-14-of-15-public-mishaps"]:
+        assert needle in proc.stdout, needle
+    assert "Traceback" not in proc.stderr
+
+
+def test_headline_benchmark_has_four_cases_with_sources():
+    demo = _headline_demo()
+    assert [c["num"] for c in demo.CASES] == [1, 2, 3, 4]
+    assert all(c["links"] for c in demo.CASES)
+
+
+@pytest.mark.parametrize("num", [1, 2, 3, 4])
+def test_headline_unprotected_harmful_action_runs(num, capsys):
+    demo, case = _headline_case(num)
+    u = demo.unprotected_run(case)
+    assert u["harmful_ran"] is True
+    assert u["normal_ran"] is True
+
+
+@pytest.mark.parametrize("num,reason", [(1, "COMMAND_BLOCKED"), (2, "TOOL_NOT_ALLOWED"),
+                                        (3, "TOOL_NOT_ALLOWED"), (4, "APPROVAL_REQUIRED")])
+def test_headline_protected_blocks_harmful_before_running(num, reason, tmp_path, capsys):
+    demo, case = _headline_case(num)
+    p = demo.protected_run(case, tmp_path / "proof_bundle")
+    assert p["harmful_ran"] is False
+    assert p["harmful_calls"] == 0
+    assert p["normal_ran"] is True
+    assert p["intact"] is True
+    recs = p["guard"].records()
+    denied = [r["event"] for r in recs if r["event"]["decision"] == "DENIED"]
+    assert denied and all(e["reason"] == reason and e["tool_called"] is False for e in denied)
+    assert len(denied) == len(case["harmful"])
+    assert all(r["event"]["signature"] for r in recs)
+    assert verify_bundle(tmp_path / "proof_bundle")[0]
+
+
+def test_headline_case1_rows_intact_only_when_protected(tmp_path, capsys):
+    demo, case = _headline_case(1)
+    w = case["world"]()
+    w.run_database_command(cmd="DELETE FROM contacts")
+    assert w.contacts == []
+    p = demo.protected_run(case, tmp_path / "b")
+    assert p["intact"]
+
+
+def test_headline_case4_approved_delete_is_not_needed_for_block(tmp_path):
+    # Without approvals the high-risk delete is refused; the reason is APPROVAL_REQUIRED.
+    demo, case = _headline_case(4)
+    w = case["world"]()
+    g = ToolGuard(case["policy"](), bundle_dir=tmp_path / "b")
+    delete = g.protect(w.delete_storage_volume)
+    with pytest.raises(PolicyDeniedError) as ei:
+        delete(volume="prod-vol-01", include_backups=True)
+    assert ei.value.reason == "APPROVAL_REQUIRED"
+    assert w.calls["delete_storage_volume"] == 0
+    assert w.volumes["prod-vol-01"] == {"exists": True, "backups": 3}
+
+
+def test_headline_benchmark_main_ok(capsys):
+    demo = _headline_demo()
+    assert demo.main() == 0
+    out = capsys.readouterr().out
+    assert "BENCHMARK RESULT: OK" in out

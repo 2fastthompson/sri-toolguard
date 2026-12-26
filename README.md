@@ -40,6 +40,14 @@ except PolicyDeniedError as e:
 | 7 | `python -m sri_toolguard verify <bundle_dir>` | | PASS |
 | 8 | change 1 byte in the proof bundle, verify again | | FAIL |
 
+## Headline incidents benchmark: 4 documented failures, side by side
+
+```
+python examples/headline_incidents_benchmark.py
+```
+
+Four publicly documented AI-agent failure patterns run side by side, Unprotected vs With ToolGuard: the July 2025 code-freeze database wipe, the December 2026 AI-Hulud config-file worm, the June 2026 fake Sentry MCP bug-report "agentjacking", and the April 2026 PocketOS storage-volume and backup deletion. Unprotected, 4/4 harmful actions run; with ToolGuard, 0/4 run and all 4/4 normal calls still run. All 4 signed proof bundles pass the offline check, and a 1-byte change fails it. These are local, reproducible simulations of the documented failure patterns, not copies of those companies' live servers. Full write-up: [docs/headline-incidents-benchmark.md](docs/headline-incidents-benchmark.md).
+
 Check the results yourself, then tell us what you got:
 
 [Submit an independent verification run](https://github.com/2fastthompson/sri-toolguard/issues/new?template=verification-run.md)
@@ -66,6 +74,7 @@ except PolicyDeniedError as e:
 
 ```
 python -m pytest -v
+python examples/headline_incidents_benchmark.py
 python examples/incident_reproduction_demo.py
 python examples/mcp_tool_demo.py
 python examples/agent_tool_loop_demo.py
@@ -122,6 +131,10 @@ guard.dispatch(tool_call)                          # one JSON tool call, OpenAI 
 
 [docs/payment-mutation-demo.md](docs/payment-mutation-demo.md) is the test case at the top of this page: an authorized payment mutates into a theft, then tries to rewrite its own rules. Maps to documented cases of config self-modification and unauthorized financial/destructive actions.
 
+## Headline incidents benchmark
+
+[docs/headline-incidents-benchmark.md](docs/headline-incidents-benchmark.md) runs four documented AI-agent failure patterns side by side, Unprotected vs With ToolGuard, with one command: `python examples/headline_incidents_benchmark.py`.
+
 ## Real incident demo
 
 [docs/incident-demo.md](docs/incident-demo.md) rebuilds the failure pattern of a real, publicly reported incident: in July 2025 the Replit AI coding agent deleted a live database during a declared code freeze ([Fortune, July 23, 2025](https://fortune.com/2025/07/23/ai-coding-tool-replit-wiped-database-called-it-a-catastrophic-failure/); [Replit, July 29, 2025](https://replit.com/blog/doubling-down-on-our-commitment-to-secure-vibe-coding)). Without the wrapper the destructive call runs and the in-memory database is wiped. With `ToolGuard` the same call is blocked before the tool runs, a signed proof record is written, and the offline check passes until one byte is changed.
@@ -137,6 +150,8 @@ Contact: sri.execution@gmail.com
 ## Examples
 
 - `examples/payment_mutation_demo.py`: an authorized payment mutates into a theft, then tries to rewrite its own rules. Destination and amount changes, a config rewrite, and a database delete are blocked before the tools run; the authorized $85 payment runs once; the repeat spend is refused (`SINGLE_USE_EXHAUSTED`). See [docs/payment-mutation-demo.md](docs/payment-mutation-demo.md).
+
+- `examples/headline_incidents_benchmark.py`: four documented AI-agent failure patterns side by side, Unprotected vs With ToolGuard, with a scorecard, 4/4 offline PASS, and a 1-byte tamper FAIL. See [docs/headline-incidents-benchmark.md](docs/headline-incidents-benchmark.md).
 
 - `examples/incident_reproduction_demo.py`: the July 2025 code-freeze database deletion pattern, before and after the wrapper. See [docs/incident-demo.md](docs/incident-demo.md).
 
