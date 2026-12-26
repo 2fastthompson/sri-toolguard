@@ -1,0 +1,162 @@
+"""Offline verification of a proof bundle written by ToolGuard.
+
+A bundle folder holds public data only:
+  manifest.json  format, issuer public key, the policy and its hash
+  records.json   signed decision records, each hash-linked to the one before it
+  merkle.json    record ids, Merkle root, signed root, inclusion proof per record
+
+Checks, in order:
+  1. every record signature (Ed25519) and event hash
+  2. sequence numbers and hash links between records
+  3. the Merkle root, its signature, and every inclusion proof
+  4. the policy: each recorded decision is recomputed from the stored policy
+     and must match, and an ALLOWED record must be one the policy allows
+No private keys and no network are needed.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from .guard import BUNDLE_FORMAT, GENESIS_HASH, entry_hash_of, event_payload
+from .hashutil import is_hex, sha256_hex
+from .merkle import MerkleTree, signed_root_payload
+from .policy import Policy, evaluate
+
+REQUIRED_FILES = ("manifest.json", "records.json", "merkle.json")
+
+
+class BundleError(Exception):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _load(path: Path):
+    if not path.is_file():
+        raise BundleError(f"MISSING_FILE:{path.name}")
+    raw = path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raise BundleError(f"BOM_NOT_ALLOWED:{path.name}")
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise BundleError(f"BAD_JSON:{path.name}")
+
+
+def _verify_sig(pub: Ed25519PublicKey, payload: bytes, sig) -> bool:
+    if not is_hex(sig, 128):
+        return False
+    try:
+        pub.verify(bytes.fromhex(sig), payload)
+        return True
+    except (InvalidSignature, ValueError):
+        return False
+
+
+def verify_bundle(bundle_dir) -> tuple[bool, str, list[str]]:
+    """Returns (ok, reason, checks_passed)."""
+    checks: list[str] = []
+    try:
+        d = Path(bundle_dir)
+        if not d.is_dir():
+            raise BundleError("BUNDLE_NOT_A_FOLDER")
+        manifest = _load(d / "manifest.json")
+        records = _load(d / "records.json")
+        merkle = _load(d / "merkle.json")
+        if not all(isinstance(x, dict) for x in (manifest, records, merkle)):
+            raise BundleError("BAD_SCHEMA")
+        if manifest.get("format") != BUNDLE_FORMAT:
+            raise BundleError("UNKNOWN_BUNDLE_FORMAT")
+        pub_hex = manifest.get("issuer_public_key")
+        if not is_hex(pub_hex, 64):
+            raise BundleError("BAD_ISSUER_PUBLIC_KEY")
+        pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex))
+        try:
+            policy = Policy.from_dict(manifest.get("policy"))
+        except (ValueError, TypeError):
+            raise BundleError("BAD_POLICY")
+        if manifest.get("policy_hash") != policy.policy_hash():
+            raise BundleError("POLICY_HASH_MISMATCH")
+        checks.append("manifest loaded (public key and policy only)")
+
+        entries = records.get("entries")
+        if not isinstance(entries, list):
+            raise BundleError("RECORDS_MALFORMED")
+        prev = GENESIS_HASH
+        ids = []
+        for i, e in enumerate(entries):
+            if not isinstance(e, dict) or not isinstance(e.get("event"), dict):
+                raise BundleError("RECORDS_MALFORMED")
+            if e.get("seq") != i + 1 or isinstance(e.get("seq"), bool):
+                raise BundleError(f"SEQ_BREAK:entry {i + 1}")
+            if e.get("prev_entry_hash") != prev:
+                raise BundleError(f"HASH_LINK_BREAK:entry {i + 1}")
+            if e.get("entry_hash") != entry_hash_of(e):
+                raise BundleError(f"ENTRY_HASH_MISMATCH:entry {i + 1}")
+            ev = e["event"]
+            payload = event_payload(ev)
+            if ev.get("event_hash") != sha256_hex(payload):
+                raise BundleError(f"EVENT_HASH_MISMATCH:entry {i + 1}")
+            if not _verify_sig(pub, payload, ev.get("signature")):
+                raise BundleError(f"SIGNATURE_INVALID:entry {i + 1}")
+            if ev.get("seq") != i + 1:
+                raise BundleError(f"EVENT_SEQ_MISMATCH:entry {i + 1}")
+            if ev.get("issuer_public_key") != pub_hex:
+                raise BundleError(f"ISSUER_KEY_MISMATCH:entry {i + 1}")
+            if ev.get("policy_hash") != manifest.get("policy_hash"):
+                raise BundleError(f"RECORD_POLICY_MISMATCH:entry {i + 1}")
+            rid = ev.get("record_id")
+            if not isinstance(rid, str) or not rid or rid in ids:
+                raise BundleError(f"BAD_RECORD_ID:entry {i + 1}")
+            ids.append(rid)
+            prev = e["entry_hash"]
+        checks.append(f"records: {len(entries)} signed records, hash links and sequence valid")
+
+        allowed = denied = 0
+        for i, e in enumerate(entries):
+            ev = e["event"]
+            decision = ev.get("decision")
+            if decision not in ("ALLOWED", "DENIED"):
+                raise BundleError(f"BAD_DECISION:entry {i + 1}")
+            if ev.get("tool_called") is not (decision == "ALLOWED"):
+                raise BundleError(f"TOOL_CALLED_FLAG_INCONSISTENT:entry {i + 1}")
+            ok, reason = evaluate(policy, ev.get("tool"), ev.get("arguments"), ev.get("approvals"))
+            if decision == "ALLOWED":
+                if not ok or ev.get("reason") != "ALLOW":
+                    raise BundleError(f"ALLOWED_AGAINST_POLICY:entry {i + 1}")
+                allowed += 1
+            else:
+                if ok:
+                    raise BundleError(f"DENIED_BUT_POLICY_ALLOWS:entry {i + 1}")
+                # Refusals made before the policy check keep their own reason.
+                if ev.get("reason") != reason and ev.get("reason") not in (
+                        "BAD_ARGUMENTS", "TOOL_NOT_ALLOWED"):
+                    raise BundleError(f"DENIAL_REASON_MISMATCH:entry {i + 1}")
+                denied += 1
+        checks.append(f"policy re-checked: {allowed} allowed, {denied} denied, every decision matches")
+
+        leaf_ids = merkle.get("leaf_ids")
+        if not isinstance(leaf_ids, list) or leaf_ids != ids:
+            raise BundleError("MERKLE_LEAVES_DO_NOT_MATCH_RECORDS")
+        tree = MerkleTree(leaf_ids)
+        root = tree.root()
+        if merkle.get("root") != root:
+            raise BundleError("MERKLE_ROOT_MISMATCH")
+        if not _verify_sig(pub, signed_root_payload(root, len(leaf_ids)), merkle.get("root_signature")):
+            raise BundleError("MERKLE_ROOT_SIGNATURE_INVALID")
+        proofs = merkle.get("proofs")
+        if not isinstance(proofs, dict) or set(proofs) != set(leaf_ids):
+            raise BundleError("MERKLE_PROOFS_MISSING")
+        for lid in leaf_ids:
+            if not MerkleTree.verify_proof(lid, proofs[lid], root):
+                raise BundleError(f"MERKLE_PROOF_INVALID:{lid}")
+        checks.append(f"merkle: root {root[:16]}... signed, {len(leaf_ids)} inclusion proofs valid")
+        return True, "OK", checks
+    except BundleError as e:
+        return False, e.reason, checks
+    except Exception as e:  # fail closed on anything unexpected
+        return False, f"VERIFY_ERROR:{type(e).__name__}", checks

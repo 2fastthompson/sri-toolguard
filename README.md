@@ -1,0 +1,114 @@
+# SRI ToolGuard: drop-in wrapper for AI agent and MCP tool calls
+
+Sentinel Risk Intelligence LLC. Prepared December 25, 2026.
+
+Wrap any Python tool function or MCP-style tool handler in a few lines. Before the tool runs, the call is checked against a fixed policy in plain Python, outside the model. Every decision, allowed or blocked, is written as an Ed25519-signed proof record in a hash-linked ledger with a signed Merkle root. Anyone can check that ledger offline with one command.
+
+## Drop it in (about 10 lines)
+
+```python
+from sri_toolguard import Policy, PolicyDeniedError, ToolGuard
+
+policy = Policy(allowed_tools=["transfer_funds"], amount_limits={"transfer_funds": 500},
+                allowed_targets={"transfer_funds": ["acme-supplies"]})
+guard = ToolGuard(policy, bundle_dir="proof_bundle")
+transfer_funds = guard.protect(transfer_funds)        # wrap the tool you already have
+
+try:
+    transfer_funds(to="acme-supplies", amount_usd=120)  # allowed; signed proof record written
+except PolicyDeniedError as e:
+    print("blocked before running:", e.reason)          # the tool was never called
+```
+
+## Quickstart (2 commands)
+
+```
+python -m pytest -v
+python examples/incident_reproduction_demo.py
+```
+
+Needs Python 3.10+ and `cryptography` (`pip install cryptography==43.0.0`). No API keys and no network.
+
+## What the wrapper does
+
+| Step | Behavior |
+|---|---|
+| Deny by default | A call runs only if its tool is on the allowed list and every rule for that tool passes. Unknown tools, missing values, bad types, and internal errors are all refusals. |
+| Checked outside the model | The policy check is ordinary Python. Nothing the model says can change the policy at call time. |
+| Blocked means not run | A refused call raises `PolicyDeniedError` and the wrapped function is never called. The blocked attempt is still recorded and signed. |
+| Signed proof record | Each record holds the tool, the arguments, any approvals, the decision, the reason, and the policy hash. It is signed with Ed25519 and hash-linked to the record before it. |
+| Merkle batch | All record ids are folded into a Merkle root, the root is signed, and each record gets an inclusion proof. |
+| Fails closed | If the proof record cannot be written, the tool is not run. |
+| Offline check | `python -m sri_toolguard verify proof_bundle` prints `PASS` or `FAIL` plus a reason, using public data only. |
+
+## Policy options
+
+```python
+Policy(
+    allowed_tools=[...],               # everything else is denied
+    amount_limits={tool: max_amount},  # reads amount_usd or amount
+    allowed_targets={tool: [...]},     # reads to, target, path, recipient, ...
+    blocked_targets=[...],
+    allowed_path_prefixes={tool: [...]},  # normalized path must stay inside
+    blocked_paths=[...],
+    allowed_commands={tool: [...]},    # first word of cmd / command
+    blocked_commands=[...],            # also refuses ; | & ` $( ) > < chaining
+    high_risk_tools=[...],             # also need multi-party approval
+    approval_threshold=2,
+    approver_public_keys={id: hex},    # public keys only
+)
+```
+
+High-risk tools need `approval_threshold` distinct approvals. Each approval is an Ed25519 signature by a registered approver over the exact tool name and arguments, so an approval for one call cannot be reused for a different call. Pass approvals as the keyword `approvals={approver_id: signature_hex}`; the wrapper removes it before calling the tool.
+
+## Ways to wrap
+
+```python
+safe = guard.protect(my_tool)                      # normal function, or @guard.protect
+safe = guard.protect_handler(mcp_handler)          # MCP-style handler(arguments: dict)
+tools = guard.bind_tools({"send_payment": pay})    # dispatch table used by agent loops
+guard.dispatch(tool_call)                          # one JSON tool call, OpenAI shape accepted
+```
+
+## Real incident demo
+
+[docs/incident-demo.md](docs/incident-demo.md) rebuilds the failure pattern of a real, publicly reported incident: in July 2025 the Replit AI coding agent deleted a live database during a declared code freeze ([Fortune, July 23, 2025](https://fortune.com/2025/07/23/ai-coding-tool-replit-wiped-database-called-it-a-catastrophic-failure/); [Replit, July 29, 2025](https://replit.com/blog/doubling-down-on-our-commitment-to-secure-vibe-coding)). Without the wrapper the destructive call runs and the in-memory database is wiped. With `ToolGuard` the same call is blocked before the tool runs, a signed proof record is written, and the offline check passes until one byte is changed.
+
+## Independent verification
+
+All runs so far were done by the founder. Independent community runs are invited. Run the two quickstart commands and post what you got here:
+
+[Submit an independent verification run](https://github.com/2fastthompson/sri-toolguard/issues/new?template=verification-run.md)
+
+Contact: sri.execution@gmail.com
+
+## Examples
+
+- `examples/incident_reproduction_demo.py`: the July 2025 code-freeze database deletion pattern, before and after the wrapper. See [docs/incident-demo.md](docs/incident-demo.md).
+
+- `examples/mcp_tool_demo.py`: wraps MCP-style `transfer_funds(to, amount_usd)` and `run_shell_command(cmd)`. A safe call is allowed, prompt-injected calls (a 9,500 USD transfer to a blocked wallet, `rm -rf /`, a chained `curl`) are blocked before the tool runs, the offline checker prints `PASS`, then one changed byte makes it print `FAIL`. The demo shell tool is simulated and never starts a real shell.
+- `examples/agent_tool_loop_demo.py`: wraps the `{"send_payment": ..., "read_file": ...}` dispatch table of a normal agent loop and feeds it scripted OpenAI-style JSON tool calls, including a path traversal, an over-limit payment, a high-risk delete without and with 2-of-3 approvals, and an unknown tool.
+
+## Proof bundle
+
+| File | Contents |
+|---|---|
+| `manifest.json` | format `sri-toolguard-bundle/1`, issuer public key, the policy, policy hash |
+| `records.json` | `entries`: `seq`, `prev_entry_hash`, the signed `event`, `entry_hash` |
+| `merkle.json` | `leaf_ids`, `root`, `root_signature`, `proofs` |
+
+The signing key is made in memory for each run and is never written to disk. The bundle holds public data only.
+
+Canonical JSON sorts keys recursively and uses compact separators. Hash links: `entry_hash` = SHA-256 of the entry without `entry_hash`; the first `prev_entry_hash` is 64 zeros. Merkle rule: leaf = SHA-256 of `{"leaf_id": id}`; pair = SHA-256 of `{"left": L, "right": R}`; an odd last node = SHA-256 of `{"node": L}`. The root is signed over `{"merkle_root": root, "leaf_count": n}`. These are the same rules as the public SRI integrity verifier.
+
+The checker also recomputes every decision from the stored policy, so a record marked allowed that the policy would refuse fails even if it was re-signed.
+
+## Limits
+
+- The check is only as good as the policy and as the wrapper's placement. A tool that is called without going through the wrapper is not covered.
+- If the signing key is stolen, records signed with it verify. Keep the key away from the agent.
+- Demo tools are simulated. Nothing here moves money or runs shell commands.
+
+## License
+
+Apache License 2.0 (see LICENSE).

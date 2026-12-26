@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sri-toolguard"
+version = "0.1.0"
+description = "Drop-in policy wrapper for AI agent and MCP tool calls, with offline-checkable signed proof records."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = ["cryptography==43.0.0"]
+
+[project.scripts]
+sri-toolguard = "sri_toolguard.cli:main"
+
+[tool.setuptools]
+packages = ["sri_toolguard"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
