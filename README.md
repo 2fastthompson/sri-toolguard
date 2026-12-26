@@ -48,6 +48,12 @@ python examples/headline_incidents_benchmark.py
 
 Four publicly documented AI-agent failure patterns run side by side, Unprotected vs With ToolGuard: the July 2025 code-freeze database wipe, the December 2026 AI-Hulud config-file worm, the June 2026 fake Sentry MCP bug-report "agentjacking", and the April 2026 PocketOS storage-volume and backup deletion. Unprotected, 4/4 harmful actions run; with ToolGuard, 0/4 run and all 4/4 normal calls still run. All 4 signed proof bundles pass the offline check, and a 1-byte change fails it. These are local, reproducible simulations of the documented failure patterns, not copies of those companies' live servers. Full write-up: [docs/headline-incidents-benchmark.md](docs/headline-incidents-benchmark.md).
 
+## Break It Challenge
+
+Think you can get past it? Try three attacks: (a) slip a denied or mutated tool call past `ToolGuard` so the underlying function actually runs, (b) reuse a single-use action without `SINGLE_USE_EXHAUSTED` or `SINGLE_USE_VIOLATION`, or (c) change a byte in a signed proof bundle and still pass `python -m sri_toolguard verify`. Every submission, whether the wrapper held or a real bypass was found, is logged openly in GitHub Issues. Details: [docs/break-it-challenge.md](docs/break-it-challenge.md).
+
+[Submit a Break It Challenge attempt](https://github.com/2fastthompson/sri-toolguard/issues/new?template=break-it-attempt.md)
+
 Check the results yourself, then tell us what you got:
 
 [Submit an independent verification run](https://github.com/2fastthompson/sri-toolguard/issues/new?template=verification-run.md)
@@ -134,6 +140,10 @@ guard.dispatch(tool_call)                          # one JSON tool call, OpenAI 
 ## Headline incidents benchmark
 
 [docs/headline-incidents-benchmark.md](docs/headline-incidents-benchmark.md) runs four documented AI-agent failure patterns side by side, Unprotected vs With ToolGuard, with one command: `python examples/headline_incidents_benchmark.py`.
+
+## Break It Challenge
+
+[docs/break-it-challenge.md](docs/break-it-challenge.md) invites engineers, security researchers, and reviewers to try to break the wrapper, single-use enforcement, and the offline proof check. Submit an attempt: [Break It Challenge issue template](https://github.com/2fastthompson/sri-toolguard/issues/new?template=break-it-attempt.md).
 
 ## Real incident demo
 
