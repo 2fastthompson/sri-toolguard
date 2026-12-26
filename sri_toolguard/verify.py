@@ -11,6 +11,10 @@ Checks, in order:
   3. the Merkle root, its signature, and every inclusion proof
   4. the policy: each recorded decision is recomputed from the stored policy
      and must match, and an ALLOWED record must be one the policy allows
+  5. single-use: walking the records in order, a single-use tool may be
+     ALLOWED at most once; a later ALLOWED record for it fails even if the
+     bundle was re-signed, and a later SINGLE_USE_EXHAUSTED refusal is valid
+     only if that tool was already allowed earlier
 No private keys and no network are needed.
 """
 from __future__ import annotations
@@ -24,7 +28,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from .guard import BUNDLE_FORMAT, GENESIS_HASH, entry_hash_of, event_payload
 from .hashutil import is_hex, sha256_hex
 from .merkle import MerkleTree, signed_root_payload
-from .policy import Policy, evaluate
+from .policy import Policy, evaluate, is_single_use
 
 REQUIRED_FILES = ("manifest.json", "records.json", "merkle.json")
 
@@ -117,6 +121,7 @@ def verify_bundle(bundle_dir) -> tuple[bool, str, list[str]]:
         checks.append(f"records: {len(entries)} signed records, hash links and sequence valid")
 
         allowed = denied = 0
+        spent_single_use = set()
         for i, e in enumerate(entries):
             ev = e["event"]
             decision = ev.get("decision")
@@ -124,20 +129,34 @@ def verify_bundle(bundle_dir) -> tuple[bool, str, list[str]]:
                 raise BundleError(f"BAD_DECISION:entry {i + 1}")
             if ev.get("tool_called") is not (decision == "ALLOWED"):
                 raise BundleError(f"TOOL_CALLED_FLAG_INCONSISTENT:entry {i + 1}")
-            ok, reason = evaluate(policy, ev.get("tool"), ev.get("arguments"), ev.get("approvals"))
+            tool = ev.get("tool")
+            single = is_single_use(policy, tool)
+            ok, reason = evaluate(policy, tool, ev.get("arguments"), ev.get("approvals"))
             if decision == "ALLOWED":
                 if not ok or ev.get("reason") != "ALLOW":
                     raise BundleError(f"ALLOWED_AGAINST_POLICY:entry {i + 1}")
+                if single and tool in spent_single_use:
+                    raise BundleError(f"SINGLE_USE_VIOLATION:entry {i + 1}")
+                if single:
+                    spent_single_use.add(tool)
                 allowed += 1
             else:
                 if ok:
-                    raise BundleError(f"DENIED_BUT_POLICY_ALLOWS:entry {i + 1}")
+                    if not (single and tool in spent_single_use
+                            and ev.get("reason") == "SINGLE_USE_EXHAUSTED"):
+                        raise BundleError(f"DENIED_BUT_POLICY_ALLOWS:entry {i + 1}")
+                    denied += 1
+                    continue
+                if ev.get("reason") == "SINGLE_USE_EXHAUSTED":
+                    raise BundleError(f"DENIAL_REASON_MISMATCH:entry {i + 1}")
                 # Refusals made before the policy check keep their own reason.
                 if ev.get("reason") != reason and ev.get("reason") not in (
                         "BAD_ARGUMENTS", "TOOL_NOT_ALLOWED"):
                     raise BundleError(f"DENIAL_REASON_MISMATCH:entry {i + 1}")
                 denied += 1
         checks.append(f"policy re-checked: {allowed} allowed, {denied} denied, every decision matches")
+        if policy.single_use or policy.single_use_tools:
+            checks.append(f"single-use re-checked in order: {len(spent_single_use)} single-use tool(s) used at most once")
 
         leaf_ids = merkle.get("leaf_ids")
         if not isinstance(leaf_ids, list) or leaf_ids != ids:

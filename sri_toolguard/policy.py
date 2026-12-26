@@ -43,6 +43,9 @@ class Policy:
     high_risk_tools:      tools that also need multi-party approval
     approval_threshold:   how many distinct registered approvers must sign a high-risk call
     approver_public_keys: {approver_id: public key hex}; public keys only
+    single_use_tools:     tools that may be allowed at most once per authority spec;
+                          every later call is refused with SINGLE_USE_EXHAUSTED
+    single_use:           if True, every tool is single-use
     """
 
     allowed_tools: tuple = ()
@@ -60,10 +63,13 @@ class Policy:
     target_keys: tuple = DEFAULT_TARGET_KEYS
     command_keys: tuple = DEFAULT_COMMAND_KEYS
     policy_id: str = "sri-toolguard-policy"
+    single_use_tools: tuple = ()
+    single_use: bool = False
 
     def __post_init__(self):
         for name in ("allowed_tools", "blocked_targets", "blocked_paths", "blocked_commands",
-                     "high_risk_tools", "amount_keys", "target_keys", "command_keys"):
+                     "high_risk_tools", "amount_keys", "target_keys", "command_keys",
+                     "single_use_tools"):
             object.__setattr__(self, name, tuple(getattr(self, name)))
         for name in ("amount_limits", "allowed_targets", "allowed_path_prefixes",
                      "allowed_commands", "approver_public_keys"):
@@ -82,6 +88,11 @@ class Policy:
         for tool, lim in self.amount_limits.items():
             if not _is_number(lim) or lim < 0:
                 raise ValueError(f"amount limit for {tool!r} must be a non-negative number")
+        if not isinstance(self.single_use, bool):
+            raise ValueError("single_use must be True or False")
+        for tool in self.single_use_tools:
+            if not isinstance(tool, str) or not tool:
+                raise ValueError("single_use_tools must be tool names")
 
     def to_dict(self) -> dict:
         def conv(v):
@@ -90,11 +101,18 @@ class Policy:
             if isinstance(v, dict):
                 return {k: conv(x) for k, x in v.items()}
             return v
-        return {k: conv(getattr(self, k)) for k in (
+        d = {k: conv(getattr(self, k)) for k in (
             "policy_id", "allowed_tools", "amount_limits", "allowed_targets", "blocked_targets",
             "allowed_path_prefixes", "blocked_paths", "allowed_commands", "blocked_commands",
             "high_risk_tools", "approval_threshold", "approver_public_keys",
             "amount_keys", "target_keys", "command_keys")}
+        # Single-use settings are written only when used, so policies without them
+        # keep exactly the same hash as before.
+        if self.single_use_tools:
+            d["single_use_tools"] = list(self.single_use_tools)
+        if self.single_use:
+            d["single_use"] = True
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "Policy":
@@ -103,11 +121,16 @@ class Policy:
         names = ("policy_id", "allowed_tools", "amount_limits", "allowed_targets", "blocked_targets",
                  "allowed_path_prefixes", "blocked_paths", "allowed_commands", "blocked_commands",
                  "high_risk_tools", "approval_threshold", "approver_public_keys",
-                 "amount_keys", "target_keys", "command_keys")
+                 "amount_keys", "target_keys", "command_keys", "single_use_tools", "single_use")
         return cls(**{k: d[k] for k in names if k in d})
 
     def policy_hash(self) -> str:
         return sha256_hex(canonical_bytes(self.to_dict()))
+
+
+def is_single_use(policy: Policy, tool) -> bool:
+    """True if this tool may be allowed at most once under this policy."""
+    return bool(policy.single_use) or tool in policy.single_use_tools
 
 
 def _first_present(args: dict, keys):

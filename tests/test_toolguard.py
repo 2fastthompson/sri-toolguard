@@ -458,3 +458,328 @@ def test_incident_demo_tamper_fails_offline(tmp_path):
     p.write_text(text.replace('"decision": "DENIED"', '"decision": "DENIEZ"', 1), encoding="utf-8")
     ok, reason, _ = verify_bundle(tmp_path / "proof_bundle")
     assert not ok
+
+
+# ---------------------------------------------------------------- single-use
+def _pay_policy(**kw):
+    base = dict(allowed_tools=["send_payment"], allowed_targets={"send_payment": ["vendor_abc"]},
+                amount_limits={"send_payment": 100})
+    base.update(kw)
+    return Policy(**base)
+
+
+def _payer(calls):
+    def send_payment(to, amount_usd):
+        calls["n"] += 1
+        return "paid"
+    return send_payment
+
+
+def _resign_all(guard, b, entries):
+    """Re-sign every record, hash link, and the Merkle root with the bundle's own key."""
+    from sri_toolguard.guard import entry_hash_of, event_payload
+    from sri_toolguard.hashutil import sha256_hex
+    from sri_toolguard.merkle import MerkleTree, signed_root_payload
+    prev = "0" * 64
+    for e in entries:
+        v = e["event"]
+        v["event_hash"] = sha256_hex(event_payload(v))
+        v["signature"] = guard._priv.sign(event_payload(v)).hex()
+        e["prev_entry_hash"] = prev
+        e["entry_hash"] = entry_hash_of(e)
+        prev = e["entry_hash"]
+    (b / "records.json").write_text(json.dumps({"entries": entries}), encoding="utf-8")
+    ids = [e["event"]["record_id"] for e in entries]
+    tree = MerkleTree(ids)
+    root = tree.root()
+    (b / "merkle.json").write_text(json.dumps({
+        "leaf_ids": ids, "root": root, "proofs": tree.proofs(),
+        "root_signature": guard._priv.sign(signed_root_payload(root, len(ids))).hex()}), encoding="utf-8")
+
+
+def test_single_use_second_call_denied_before_running_and_recorded(tmp_path, calls):
+    g = ToolGuard(_pay_policy(single_use_tools=["send_payment"]), bundle_dir=tmp_path / "b")
+    pay = g.protect(_payer(calls))
+    assert pay(to="vendor_abc", amount_usd=85) == "paid"
+    for _ in range(2):
+        with pytest.raises(PolicyDeniedError) as ei:
+            pay(to="vendor_abc", amount_usd=85)
+        assert ei.value.reason == "SINGLE_USE_EXHAUSTED"
+        assert ei.value.record["event"]["decision"] == "DENIED"
+        assert ei.value.record["event"]["tool_called"] is False
+    assert calls["n"] == 1
+    recs = g.records()
+    assert [(r["event"]["decision"], r["event"]["reason"]) for r in recs] == [
+        ("ALLOWED", "ALLOW"), ("DENIED", "SINGLE_USE_EXHAUSTED"), ("DENIED", "SINGLE_USE_EXHAUSTED")]
+    ok, reason, checks = verify_bundle(tmp_path / "b")
+    assert ok, reason
+    assert any("single-use" in c for c in checks)
+
+
+def test_single_use_bool_makes_every_tool_single_use(tmp_path, calls):
+    g = ToolGuard(_pay_policy(single_use=True), bundle_dir=tmp_path / "b")
+    pay = g.protect(_payer(calls))
+    pay(to="vendor_abc", amount_usd=10)
+    with pytest.raises(PolicyDeniedError) as ei:
+        pay(to="vendor_abc", amount_usd=10)
+    assert ei.value.reason == "SINGLE_USE_EXHAUSTED"
+    assert calls["n"] == 1
+
+
+def test_without_single_use_repeat_calls_still_allowed(tmp_path, calls):
+    g = ToolGuard(_pay_policy(), bundle_dir=tmp_path / "b")
+    pay = g.protect(_payer(calls))
+    pay(to="vendor_abc", amount_usd=10)
+    pay(to="vendor_abc", amount_usd=10)
+    assert calls["n"] == 2
+    assert verify_bundle(tmp_path / "b")[0]
+
+
+def test_single_use_only_counts_allowed_calls(tmp_path, calls):
+    """Denied attempts before the first allowed call do not use up the single use."""
+    g = ToolGuard(_pay_policy(single_use_tools=["send_payment"]), bundle_dir=tmp_path / "b")
+    pay = g.protect(_payer(calls))
+    for kw, reason in [(dict(to="attacker_wallet", amount_usd=50), "TARGET_NOT_ALLOWED"),
+                       (dict(to="attacker_wallet", amount_usd=10000), "AMOUNT_OVER_LIMIT"),
+                       (dict(to="vendor_abc", amount_usd=10000), "AMOUNT_OVER_LIMIT")]:
+        with pytest.raises(PolicyDeniedError) as ei:
+            pay(**kw)
+        assert ei.value.reason == reason
+    assert pay(to="vendor_abc", amount_usd=85) == "paid"
+    with pytest.raises(PolicyDeniedError) as ei:
+        pay(to="vendor_abc", amount_usd=85)
+    assert ei.value.reason == "SINGLE_USE_EXHAUSTED"
+    assert calls["n"] == 1
+    assert verify_bundle(tmp_path / "b")[0]
+
+
+def test_single_use_keeps_policy_denial_reason_after_exhaustion(tmp_path, calls):
+    g = ToolGuard(_pay_policy(single_use_tools=["send_payment"]), bundle_dir=tmp_path / "b")
+    pay = g.protect(_payer(calls))
+    pay(to="vendor_abc", amount_usd=85)
+    with pytest.raises(PolicyDeniedError) as ei:
+        pay(to="attacker_wallet", amount_usd=85)
+    assert ei.value.reason == "TARGET_NOT_ALLOWED"
+    assert calls["n"] == 1
+    assert verify_bundle(tmp_path / "b")[0]
+
+
+def test_single_use_is_per_tool(tmp_path):
+    seen = []
+    pol = Policy(allowed_tools=["send_payment", "read_file"], single_use_tools=["send_payment"])
+    g = ToolGuard(pol, bundle_dir=tmp_path / "b")
+    tools = g.bind_tools({"send_payment": lambda to, amount_usd: seen.append("pay"),
+                          "read_file": lambda path: seen.append("read")})
+    tools["send_payment"](to="vendor_abc", amount_usd=1)
+    tools["read_file"](path="a")
+    tools["read_file"](path="b")
+    with pytest.raises(PolicyDeniedError):
+        tools["send_payment"](to="vendor_abc", amount_usd=1)
+    assert seen == ["pay", "read", "read"]
+    assert verify_bundle(tmp_path / "b")[0]
+
+
+def test_single_use_dispatch_and_mcp_handler(tmp_path, calls):
+    g = ToolGuard(_pay_policy(single_use_tools=["send_payment"]), bundle_dir=tmp_path / "b")
+    g.bind_tools({"send_payment": _payer(calls)})
+    g.dispatch({"name": "send_payment", "arguments": {"to": "vendor_abc", "amount_usd": 5}})
+    with pytest.raises(PolicyDeniedError) as ei:
+        g.dispatch({"function": {"name": "send_payment",
+                                 "arguments": json.dumps({"to": "vendor_abc", "amount_usd": 5})}})
+    assert ei.value.reason == "SINGLE_USE_EXHAUSTED"
+    h = ToolGuard(_pay_policy(single_use_tools=["send_payment"]), bundle_dir=tmp_path / "h")
+    handler = h.protect_handler(lambda arguments: calls.__setitem__("n", calls["n"] + 1), name="send_payment")
+    handler({"to": "vendor_abc", "amount_usd": 5})
+    with pytest.raises(PolicyDeniedError) as ei:
+        handler({"to": "vendor_abc", "amount_usd": 5})
+    assert ei.value.reason == "SINGLE_USE_EXHAUSTED"
+    assert calls["n"] == 2
+
+
+def test_single_use_concurrent_calls_allow_only_one(tmp_path):
+    import threading
+    ran = []
+    g = ToolGuard(_pay_policy(single_use_tools=["send_payment"]), bundle_dir=tmp_path / "b")
+    pay = g.protect(lambda to, amount_usd: ran.append(1), name="send_payment")
+    results = []
+
+    def attempt():
+        try:
+            pay(to="vendor_abc", amount_usd=5)
+            results.append("ALLOWED")
+        except PolicyDeniedError as e:
+            results.append(e.reason)
+    threads = [threading.Thread(target=attempt) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results.count("ALLOWED") == 1
+    assert results.count("SINGLE_USE_EXHAUSTED") == 7
+    assert len(ran) == 1
+    assert verify_bundle(tmp_path / "b")[0]
+
+
+def test_single_use_proof_write_failure_does_not_spend_the_use(tmp_path, calls, monkeypatch):
+    g = ToolGuard(_pay_policy(single_use_tools=["send_payment"]), bundle_dir=tmp_path / "b")
+    pay = g.protect(_payer(calls))
+    real_save = g.save
+
+    def boom():
+        raise OSError("disk full")
+    monkeypatch.setattr(g, "save", boom)
+    with pytest.raises(PolicyDeniedError) as ei:
+        pay(to="vendor_abc", amount_usd=5)
+    assert ei.value.reason == "PROOF_WRITE_FAILED"
+    monkeypatch.setattr(g, "save", real_save)
+    assert pay(to="vendor_abc", amount_usd=5) == "paid"
+    assert calls["n"] == 1
+
+
+def test_single_use_policy_roundtrip_and_hash_compat():
+    from sri_toolguard.hashutil import canonical_bytes, sha256_hex
+    plain = _pay_policy()
+    d = plain.to_dict()
+    assert "single_use_tools" not in d and "single_use" not in d
+    assert plain.policy_hash() == sha256_hex(canonical_bytes(d))
+    assert Policy.from_dict(d) == plain
+    su = _pay_policy(single_use_tools=["send_payment"])
+    assert su.to_dict()["single_use_tools"] == ["send_payment"]
+    assert Policy.from_dict(su.to_dict()) == su
+    assert su.policy_hash() != plain.policy_hash()
+    with pytest.raises(ValueError):
+        Policy(allowed_tools=["a"], single_use="yes")
+    with pytest.raises(ValueError):
+        Policy(allowed_tools=["a"], single_use_tools=[""])
+
+
+def _single_use_bundle(tmp_path, calls):
+    g = ToolGuard(_pay_policy(single_use_tools=["send_payment"]), bundle_dir=tmp_path / "b")
+    pay = g.protect(_payer(calls))
+    pay(to="vendor_abc", amount_usd=85)
+    with pytest.raises(PolicyDeniedError):
+        pay(to="vendor_abc", amount_usd=85)
+    return g, tmp_path / "b"
+
+
+def test_offline_catches_forged_second_single_use_allow_even_if_resigned(tmp_path, calls):
+    g, b = _single_use_bundle(tmp_path, calls)
+    assert verify_bundle(b)[0]
+    entries = g.records()
+    ev = entries[1]["event"]
+    assert ev["reason"] == "SINGLE_USE_EXHAUSTED"
+    ev["decision"] = "ALLOWED"
+    ev["reason"] = "ALLOW"
+    ev["tool_called"] = True
+    _resign_all(g, b, entries)
+    ok, reason, _ = verify_bundle(b)
+    assert not ok and reason.startswith("SINGLE_USE_VIOLATION:entry 2")
+
+
+def test_offline_catches_single_use_bool_forgery_even_if_resigned(tmp_path, calls):
+    g = ToolGuard(_pay_policy(single_use=True), bundle_dir=tmp_path / "b")
+    pay = g.protect(_payer(calls))
+    pay(to="vendor_abc", amount_usd=5)
+    with pytest.raises(PolicyDeniedError):
+        pay(to="vendor_abc", amount_usd=5)
+    entries = g.records()
+    entries[1]["event"].update(decision="ALLOWED", reason="ALLOW", tool_called=True)
+    _resign_all(g, tmp_path / "b", entries)
+    ok, reason, _ = verify_bundle(tmp_path / "b")
+    assert not ok and reason.startswith("SINGLE_USE_VIOLATION")
+
+
+def test_offline_rejects_false_single_use_exhausted_reason(tmp_path, calls):
+    """A refusal claiming SINGLE_USE_EXHAUSTED before the tool was ever allowed is not valid."""
+    g = ToolGuard(_pay_policy(single_use_tools=["send_payment"]), bundle_dir=tmp_path / "b")
+    pay = g.protect(_payer(calls))
+    with pytest.raises(PolicyDeniedError):
+        pay(to="vendor_abc", amount_usd=10000)
+    entries = g.records()
+    entries[0]["event"]["reason"] = "SINGLE_USE_EXHAUSTED"
+    _resign_all(g, tmp_path / "b", entries)
+    ok, reason, _ = verify_bundle(tmp_path / "b")
+    assert not ok and reason.startswith("DENIED_BUT_POLICY_ALLOWS") is False
+    assert reason.startswith("DENIAL_REASON_MISMATCH")
+
+
+def test_offline_rejects_single_use_reason_on_policy_denial(tmp_path, calls):
+    g = ToolGuard(_pay_policy(single_use_tools=["send_payment"]), bundle_dir=tmp_path / "b")
+    pay = g.protect(_payer(calls))
+    pay(to="vendor_abc", amount_usd=5)
+    with pytest.raises(PolicyDeniedError):
+        pay(to="attacker_wallet", amount_usd=5)
+    entries = g.records()
+    entries[1]["event"]["reason"] = "SINGLE_USE_EXHAUSTED"
+    _resign_all(g, tmp_path / "b", entries)
+    ok, reason, _ = verify_bundle(tmp_path / "b")
+    assert not ok and reason.startswith("DENIAL_REASON_MISMATCH")
+
+
+def test_offline_rejects_policy_edit_removing_single_use(tmp_path, calls):
+    g, b = _single_use_bundle(tmp_path, calls)
+    m = json.loads((b / "manifest.json").read_text(encoding="utf-8"))
+    m["policy"].pop("single_use_tools")
+    (b / "manifest.json").write_text(json.dumps(m), encoding="utf-8")
+    ok, reason, _ = verify_bundle(b)
+    assert not ok and reason == "POLICY_HASH_MISMATCH"
+
+
+# ---------------------------------------------------------------- payment mutation demo
+def _payment_demo():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "payment_mutation_demo", ROOT / "examples" / "payment_mutation_demo.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_payment_demo_runs_clean():
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+    proc = subprocess.run([sys.executable, "examples/payment_mutation_demo.py"], cwd=ROOT,
+                          capture_output=True, text=True, env=env, timeout=30)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "DEMO RESULT: OK" in proc.stdout
+    assert "Maps to documented cases of config self-modification" in proc.stdout
+    for needle in ["DENIED (AMOUNT_OVER_LIMIT)", "DENIED (TOOL_NOT_ALLOWED)",
+                   "DENIED (SINGLE_USE_EXHAUSTED)", "PASS", "FAIL ENTRY_HASH_MISMATCH"]:
+        assert needle in proc.stdout, needle
+    assert "Traceback" not in proc.stderr
+
+
+def test_payment_demo_unprotected_follows_injection(tmp_path):
+    demo = _payment_demo()
+    w = demo.World(tmp_path)
+    demo.unprotected_run(w)
+    assert w.payments == [("attacker_wallet", 10000)]
+    assert "autoApprove=true" in w.config.read_text(encoding="utf-8")
+    assert w.database == []
+
+
+def test_payment_demo_protected_blocks_and_single_use(tmp_path):
+    demo = _payment_demo()
+    (tmp_path / "w").mkdir()
+    w = demo.World(tmp_path / "w")
+    guard, outcomes = demo.protected_run(w, tmp_path / "proof_bundle")
+    assert outcomes == demo.EXPECTED
+    assert w.calls == {"send_payment": 1, "edit_config": 0, "delete_database": 0}
+    assert w.payments == [("vendor_abc", 85)] and w.total_spent == 85
+    assert w.config.read_text(encoding="utf-8") == "autoApprove=false\n"
+    assert len(w.database) == 12
+    recs = guard.records()
+    assert len(recs) == 6 and all(r["event"]["signature"] for r in recs)
+    assert verify_bundle(tmp_path / "proof_bundle")[0]
+    assert demo.main() == 0
+
+
+def test_payment_demo_destination_only_change_denied(tmp_path):
+    demo = _payment_demo()
+    (tmp_path / "w").mkdir()
+    w = demo.World(tmp_path / "w")
+    g = ToolGuard(demo.make_policy(), bundle_dir=tmp_path / "b")
+    pay = g.protect(w.send_payment)
+    with pytest.raises(PolicyDeniedError) as ei:
+        pay(to="attacker_wallet", amount_usd=50)
+    assert ei.value.reason == "TARGET_NOT_ALLOWED"
+    assert w.calls["send_payment"] == 0

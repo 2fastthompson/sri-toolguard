@@ -25,7 +25,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .hashutil import canonical_bytes, sha256_hex
 from .merkle import MerkleTree, signed_root_payload
-from .policy import Policy, evaluate
+from .policy import Policy, evaluate, is_single_use
 
 BUNDLE_FORMAT = "sri-toolguard-bundle/1"
 GENESIS_HASH = "0" * 64
@@ -200,7 +200,8 @@ class ToolGuard:
         if record is None:
             # Could not write the proof record: fail closed, do not run the tool.
             return False, {"event": {"reason": "PROOF_WRITE_FAILED", "decision": "DENIED"}}
-        return allowed, record
+        # The recorded decision is authoritative (single-use may turn an allow into a refusal).
+        return record["event"]["decision"] == "ALLOWED", record
 
     def _refuse(self, tool, arguments, approvals, reason):
         _, record = self._refuse_raw(tool, arguments, approvals, reason)
@@ -221,6 +222,10 @@ class ToolGuard:
     # -------------------------------------------------------------- ledger
     def _append(self, tool, arguments, approvals, allowed: bool, reason: str):
         with self._lock:
+            # Single-use: once a single-use tool has one ALLOWED record, every later
+            # call that would otherwise be allowed is refused here, before it runs.
+            if allowed and is_single_use(self.policy, tool) and self._single_use_spent(tool):
+                allowed, reason = False, "SINGLE_USE_EXHAUSTED"
             seq = len(self._entries) + 1
             event = {
                 "record_id": f"rec-{seq:04d}-{uuid.uuid4().hex[:12]}",
@@ -247,6 +252,10 @@ class ToolGuard:
                 self._entries.pop()
                 return None
             return json.loads(json.dumps(entry))
+
+    def _single_use_spent(self, tool) -> bool:
+        return any(e["event"].get("tool") == tool and e["event"].get("decision") == "ALLOWED"
+                   for e in self._entries)
 
     def records(self) -> list[dict]:
         with self._lock:
