@@ -1,5 +1,7 @@
 # SRI ToolGuard: drop-in wrapper for AI agent and MCP tool calls
 
+[![tests](https://github.com/2fastthompson/sri-toolguard/actions/workflows/tests.yml/badge.svg)](https://github.com/2fastthompson/sri-toolguard/actions/workflows/tests.yml)
+
 Sentinel Risk Intelligence LLC. Prepared December 25, 2026.
 
 Wrap any Python tool function or MCP-style tool handler in a few lines. Before the tool runs, the call is checked against a fixed policy in plain Python, outside the model. Every decision, allowed or blocked, is written as an Ed25519-signed proof record in a hash-linked ledger with a signed Merkle root. Anyone can check that ledger offline with one command.
