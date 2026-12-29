@@ -9,5 +9,5 @@ from .guard import PolicyDeniedError, ToolGuard
 from .policy import Policy
 from .verify import verify_bundle
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = ["Policy", "PolicyDeniedError", "ToolGuard", "verify_bundle", "__version__"]

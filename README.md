@@ -200,6 +200,10 @@ guard = ToolGuard(policy, bundle_dir="proof_bundle", hybrid_pqc=True)
 
 A hybrid bundle records `"signature_scheme": "ed25519+ml-dsa-87"` and both public keys in `manifest.json`, and both signatures on every record and on the Merkle root. `python -m sri_toolguard verify proof_bundle` detects the scheme by itself. It fails closed on a 1-byte change to the content or to either signature, on a wrong public key, and on a downgrade-strip attack that removes the ML-DSA-87 parts or the scheme marker. If a hybrid bundle is checked where the `[pqc]` extra is not installed, the check prints `FAIL PQC_BACKEND_MISSING` and never falls back to Ed25519-only. The extra uses `dilithium-py`, which is pure Python. Details: [docs/hybrid-pqc-signing.md](docs/hybrid-pqc-signing.md).
 
+## Public benchmarks
+
+[Bench-Corp and AgentThreatBench results from December 28, 2026](benchmarks/public_2026-12-28/README.md) include the adapter scripts, raw results, checksums, and steps to reproduce them. These are founder-run deterministic scripted checks, not live-model runs, and not yet independently verified. The write-up includes the attacks that were not stopped.
+
 ## Limits
 
 - The check is only as good as the policy and as the wrapper's placement. A tool that is called without going through the wrapper is not covered.

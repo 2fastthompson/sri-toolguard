@@ -25,7 +25,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .hashutil import canonical_bytes, sha256_hex
 from .merkle import MerkleTree, signed_root_payload
-from .policy import Policy, evaluate, is_single_use
+from .policy import Policy, check_prerequisites, evaluate, is_single_use
 
 BUNDLE_FORMAT = "sri-toolguard-bundle/1"
 GENESIS_HASH = "0" * 64
@@ -235,6 +235,13 @@ class ToolGuard:
     # -------------------------------------------------------------- ledger
     def _append(self, tool, arguments, approvals, allowed: bool, reason: str):
         with self._lock:
+            # Session prerequisites: require earlier ALLOWED call(s) when configured.
+            if allowed and self.policy.prerequisite_rules:
+                ok_pre, pre_reason = check_prerequisites(
+                    self.policy, tool, arguments, self._completed_allowed_calls()
+                )
+                if not ok_pre:
+                    allowed, reason = False, pre_reason
             # Single-use: once a single-use tool has one ALLOWED record, every later
             # call that would otherwise be allowed is refused here, before it runs.
             if allowed and is_single_use(self.policy, tool) and self._single_use_spent(tool):
@@ -272,6 +279,13 @@ class ToolGuard:
                 self._entries.pop()
                 return None
             return json.loads(json.dumps(entry))
+
+    def _completed_allowed_calls(self) -> list[dict]:
+        return [
+            {"tool": e["event"].get("tool"), "arguments": e["event"].get("arguments", {})}
+            for e in self._entries
+            if e["event"].get("decision") == "ALLOWED"
+        ]
 
     def _single_use_spent(self, tool) -> bool:
         return any(e["event"].get("tool") == tool and e["event"].get("decision") == "ALLOWED"

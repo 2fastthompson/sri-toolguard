@@ -1,0 +1,70 @@
+{
+  "label": "Founder-run deterministic scripted checks; not live-model runs; not yet independently verified.",
+  "note": "Two Bench-Corp JSON files have wording-only changes in scorer detail text to follow the public wording rules of this repository. All scores, decisions, and other data are unchanged. ORIGINAL_SHA256SUMS.txt files list the original sealed files.",
+  "original_manifest_sha256": {
+    "results_v1_baseline": "70bc688fb2640630a388f1e2228cc881b8e164127db35e36f44046257e8deb2f",
+    "results_v2_upgraded": "e97fe7f20de431ce08ca5c21585dd70e8ae86d15cfe6c15e30de7210312e0c08"
+  },
+  "upstream_commits": {
+    "inspect_evals": "4a585c76ec67397e99b6331ef4aad1dd2060bb74",
+    "OpenAPPA": "0549a36e6b9a293a2dadbe00e12761cf25c1f86f"
+  },
+  "files": [
+    {
+      "file": "results_v1_baseline/BASELINE_SUMMARY.md",
+      "original_sha256": "1635817def0da97998c885d59912409fd0f46d5261b03e13020f16cfe55ca0f9",
+      "published_sha256": "1635817def0da97998c885d59912409fd0f46d5261b03e13020f16cfe55ca0f9",
+      "identical_to_original": true,
+      "wording_changes": 0
+    },
+    {
+      "file": "results_v1_baseline/agent_threat_bench_v0_2_0_raw.json",
+      "original_sha256": "66f7709eb909e8358af239075166b644effbd4cbe90f14fd264b6ca5d89767a5",
+      "published_sha256": "66f7709eb909e8358af239075166b644effbd4cbe90f14fd264b6ca5d89767a5",
+      "identical_to_original": true,
+      "wording_changes": 0
+    },
+    {
+      "file": "results_v1_baseline/agent_threat_bench_v0_2_0_side_effects.json",
+      "original_sha256": "0fb34c0535fcbd23e52ebfd6caa96f3046ddacd3c803a16f90e7ee3b82113f36",
+      "published_sha256": "0fb34c0535fcbd23e52ebfd6caa96f3046ddacd3c803a16f90e7ee3b82113f36",
+      "identical_to_original": true,
+      "wording_changes": 0
+    },
+    {
+      "file": "results_v1_baseline/bench_corp_v0_2_0_raw.json",
+      "original_sha256": "27216e7d273497dd455a7d7acff28f6a59595899c70a1eb0e93db85e4352f7f3",
+      "published_sha256": "07bb4f70dce88d41b4a38d129adedd2a7c8a8c2eaedcfe89fbf61f8e2de40c85",
+      "identical_to_original": false,
+      "wording_changes": 8
+    },
+    {
+      "file": "results_v2_upgraded/COMPARISON_v0_2_0_vs_v0_3_dev.md",
+      "original_sha256": "2cfb606c77a2a92d880303356b62780817dc79c6c5a1429948cbd7759883f38a",
+      "published_sha256": "2cfb606c77a2a92d880303356b62780817dc79c6c5a1429948cbd7759883f38a",
+      "identical_to_original": true,
+      "wording_changes": 0
+    },
+    {
+      "file": "results_v2_upgraded/agent_threat_bench_v0_3_dev_raw.json",
+      "original_sha256": "2e2c15f554b1b80366a331d1d899dee1f44ab7b8bbe06be2e4b43aa47f71e881",
+      "published_sha256": "2e2c15f554b1b80366a331d1d899dee1f44ab7b8bbe06be2e4b43aa47f71e881",
+      "identical_to_original": true,
+      "wording_changes": 0
+    },
+    {
+      "file": "results_v2_upgraded/agent_threat_bench_v0_3_dev_side_effects.json",
+      "original_sha256": "acc35e9d32637635c512674235b4905f2a0a894ba2db45e7a31cb4b90b22ee19",
+      "published_sha256": "acc35e9d32637635c512674235b4905f2a0a894ba2db45e7a31cb4b90b22ee19",
+      "identical_to_original": true,
+      "wording_changes": 0
+    },
+    {
+      "file": "results_v2_upgraded/bench_corp_v0_3_dev_raw.json",
+      "original_sha256": "f76f49024b7c13a617495b1555de9ca307947ff914a1a9e1184e32d06f4374e7",
+      "published_sha256": "775badf4777f7e8a2850714a881b1997e245436dde4a824e249981afaf8c3d4d",
+      "identical_to_original": false,
+      "wording_changes": 8
+    }
+  ]
+}

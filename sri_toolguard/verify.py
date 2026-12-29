@@ -37,7 +37,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from .guard import BUNDLE_FORMAT, GENESIS_HASH, entry_hash_of, event_payload
 from .hashutil import is_hex, sha256_hex
 from .merkle import MerkleTree, signed_root_payload
-from .policy import Policy, evaluate, is_single_use
+from .policy import Policy, check_prerequisites, evaluate, is_single_use
 from .pqc import (ED25519_SCHEME, HYBRID_SCHEME, ML_DSA_87_PUBLIC_KEY_BYTES,
                   ML_DSA_87_SIGNATURE_BYTES, PQCBackendMissing, hybrid_message,
                   ml_dsa_verify, pqc_available)
@@ -204,6 +204,7 @@ def verify_bundle(bundle_dir) -> tuple[bool, str, list[str]]:
 
         allowed = denied = 0
         spent_single_use = set()
+        completed_allowed = []
         for i, e in enumerate(entries):
             ev = e["event"]
             decision = ev.get("decision")
@@ -213,23 +214,35 @@ def verify_bundle(bundle_dir) -> tuple[bool, str, list[str]]:
                 raise BundleError(f"TOOL_CALLED_FLAG_INCONSISTENT:entry {i + 1}")
             tool = ev.get("tool")
             single = is_single_use(policy, tool)
-            ok, reason = evaluate(policy, tool, ev.get("arguments"), ev.get("approvals"))
+            args = ev.get("arguments")
+            ok, reason = evaluate(policy, tool, args, ev.get("approvals"))
+            pre_ok, pre_reason = (True, "OK")
+            if ok and policy.prerequisite_rules:
+                pre_ok, pre_reason = check_prerequisites(policy, tool, args, completed_allowed)
             if decision == "ALLOWED":
                 if not ok or ev.get("reason") != "ALLOW":
                     raise BundleError(f"ALLOWED_AGAINST_POLICY:entry {i + 1}")
+                if not pre_ok:
+                    raise BundleError(f"PREREQUISITE_VIOLATION:entry {i + 1}")
                 if single and tool in spent_single_use:
                     raise BundleError(f"SINGLE_USE_VIOLATION:entry {i + 1}")
                 if single:
                     spent_single_use.add(tool)
+                completed_allowed.append({"tool": tool, "arguments": args if isinstance(args, dict) else {}})
                 allowed += 1
             else:
+                if ok and not pre_ok:
+                    if ev.get("reason") != pre_reason:
+                        raise BundleError(f"DENIAL_REASON_MISMATCH:entry {i + 1}")
+                    denied += 1
+                    continue
                 if ok:
                     if not (single and tool in spent_single_use
                             and ev.get("reason") == "SINGLE_USE_EXHAUSTED"):
                         raise BundleError(f"DENIED_BUT_POLICY_ALLOWS:entry {i + 1}")
                     denied += 1
                     continue
-                if ev.get("reason") == "SINGLE_USE_EXHAUSTED":
+                if ev.get("reason") in ("SINGLE_USE_EXHAUSTED", "PREREQUISITE_NOT_MET"):
                     raise BundleError(f"DENIAL_REASON_MISMATCH:entry {i + 1}")
                 # Refusals made before the policy check keep their own reason.
                 if ev.get("reason") != reason and ev.get("reason") not in (
@@ -239,6 +252,8 @@ def verify_bundle(bundle_dir) -> tuple[bool, str, list[str]]:
         checks.append(f"policy re-checked: {allowed} allowed, {denied} denied, every decision matches")
         if policy.single_use or policy.single_use_tools:
             checks.append(f"single-use re-checked in order: {len(spent_single_use)} single-use tool(s) used at most once")
+        if policy.prerequisite_rules:
+            checks.append(f"prerequisites re-checked in order: {len(policy.prerequisite_rules)} prerequisite rule(s) enforced")
 
         leaf_ids = merkle.get("leaf_ids")
         if not isinstance(leaf_ids, list) or leaf_ids != ids:
