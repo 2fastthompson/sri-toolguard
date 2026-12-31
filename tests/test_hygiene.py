@@ -33,6 +33,20 @@ ALLOWED_EMAIL = _t("7372692e657865637574696f6e40676d61696c2e636f6d")
 SKIP_DIRS = {"__pycache__", ".pytest_cache", ".git"}
 
 
+ALLOWED_IMAGES = {
+    "docs/sri-toolguard-diagram.png": (b"\x89PNG\r\n\x1a\n",),
+    "docs/sri-integrity-demo.gif": (b"GIF87a", b"GIF89a"),
+}
+
+def _is_allowed_image(p):
+    rel = p.relative_to(ROOT).as_posix()
+    if rel not in ALLOWED_IMAGES:
+        return False
+    assert not p.is_symlink(), p
+    assert p.read_bytes().startswith(ALLOWED_IMAGES[rel]), p
+    return True
+
+
 def _files():
     out = []
     for dirpath, dirnames, filenames in os.walk(ROOT):
@@ -51,6 +65,8 @@ def test_no_banned_wording_in_contents_or_names():
                 assert w not in low, (name, w)
     for p in _files():
         if p.name == "SHA256SUMS":
+            continue
+        if _is_allowed_image(p):
             continue
         text = p.read_text(encoding="utf-8").lower().replace(ALLOWED_EMAIL, "")
         for w in BANNED_WORDS + BANNED_PHRASES:
@@ -81,6 +97,8 @@ def test_text_files_utf8_without_bom():
     for p in _files():
         raw = p.read_bytes()
         assert not raw.startswith(b"\xef\xbb\xbf"), p
+        if _is_allowed_image(p):
+            continue
         raw.decode("utf-8")
 
 

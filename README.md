@@ -6,6 +6,8 @@ Sentinel Risk Intelligence LLC. Prepared December 25, 2026.
 
 Wrap any Python tool function or MCP-style tool handler in a few lines. Before the tool runs, the call is checked against a fixed policy in plain Python, outside the model. Every decision, allowed or blocked, is written as an Ed25519-signed proof record in a hash-linked ledger with a signed Merkle root. Anyone can check that ledger offline with one command.
 
+![SRI ToolGuard checks wrapped tool calls and writes a signed record](docs/sri-toolguard-diagram.png)
+
 ## Start here: the payment mutation test case (under 10 seconds)
 
 ```
@@ -209,6 +211,16 @@ A hybrid bundle records `"signature_scheme": "ed25519+ml-dsa-87"` and both publi
 - The check is only as good as the policy and as the wrapper's placement. A tool that is called without going through the wrapper is not covered.
 - If the signing key is stolen, records signed with it verify. Keep the key away from the agent.
 - Demo tools are simulated. Nothing here moves money or runs shell commands.
+
+## Links
+
+- Website: [Sentinel Risk Intelligence](https://www.sentinelriskintelligence.com)
+- Main public package for approvals, one-time use, and offline verification: [sri-integrity-verifier](https://github.com/2fastthompson/sri-integrity-verifier)
+- Related public kit: [The-Discovery](https://github.com/2fastthompson/The-Discovery)
+
+![Animated illustration of the separate sri-integrity-verifier project](docs/sri-integrity-demo.gif)
+
+*The animation above shows [sri-integrity-verifier](https://github.com/2fastthompson/sri-integrity-verifier), a separate project.*
 
 ## License
 
